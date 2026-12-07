@@ -1,0 +1,8 @@
+# Build outputs — generated in this directory (www/ at the repo root, the
+# directory uploaded to the server) by
+# `make -f wasm/shim/Makefile.emscripten`. Do not commit these; only the
+# hand-written files under wasm/shim/ and this file belong in the repo.
+pt2-clone.html
+pt2-clone.js
+pt2-clone.wasm
+pt2-clone.data

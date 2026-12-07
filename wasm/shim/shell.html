@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en-us">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pt2-clone (ProTracker 2.3D clone) — Web</title>
+<style>
+  body { font-family: Verdana, Geneva, sans-serif; background: #202020; color: #d0d0d0; margin: 0; }
+  .emscripten { padding-right: 0; margin-left: auto; margin-right: auto; display: block; }
+  div.emscripten { text-align: center; }
+  div.emscripten_border { border: 1px solid black; }
+  canvas.emscripten {
+    border: 0px none; background-color: black;
+    /* 320x255 tracker screen, integer-scaled x3, crisp pixels */
+    width: 960px; height: 765px;
+    image-rendering: pixelated; image-rendering: crisp-edges;
+    max-width: 96vw; max-height: 76vh; object-fit: contain;
+  }
+  #status { display: inline-block; vertical-align: top; margin-top: 8px; font-weight: bold; color: rgb(120, 120, 120); }
+  #progress { height: 20px; width: 300px; }
+  #controls { margin-top: 6px; font-size: 13px; color: #a0a0a0; }
+  #controls a { color: #7fb0d8; }
+  #output { width: 90%; max-width: 960px; height: 140px; margin: 10px auto 0 auto; display: block;
+            background-color: #101010; color: #c0c0c0; font-family: monospace; font-size: 12px;
+            border: 1px solid #404040; padding: 4px; }
+  h1 { font-size: 18px; margin: 10px 0 4px 0; text-align: center; color: #e0e0e0; }
+  p.note { text-align: center; font-size: 13px; color: #a0a0a0; margin: 4px 0; }
+</style>
+</head>
+<body>
+<h1>pt2-clone &mdash; ProTracker 2.3D clone (Web/WASM)</h1>
+<p class="note">Click the tracker screen once if audio stays silent (browsers require a user
+gesture to start audio). Your modules, samples and settings persist in this browser
+(IndexedDB). No demo module is bundled yet &mdash; load one via Disk Op.</p>
+
+<div class="emscripten" id="status">Downloading...</div>
+<div class="emscripten">
+  <progress value="0" max="100" id="progress" hidden=1></progress>
+</div>
+<div class="emscripten_border">
+  <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()" tabindex=-1></canvas>
+</div>
+<div id="controls">
+  <span>Keys/mouse work as in the native tracker. Fullscreen: use the tracker's own
+  fullscreen toggle. Files live in the browser's persistent storage; use Disk Op. to
+  save/load .mod files.</span>
+</div>
+<textarea class="emscripten" id="output" rows="8" readonly></textarea>
+
+<script type='text/javascript'>
+  var statusElement = document.getElementById('status');
+  var progressElement = document.getElementById('progress');
+
+  var Module = {
+    print: (function() {
+      var element = document.getElementById('output');
+      if (element) element.value = ''; // clear browser cache
+      return function(text) {
+        if (arguments.length > 1) text = Array.prototype.slice.call(arguments).join(' ');
+        console.log(text);
+        if (element) {
+          element.value += text + "\n";
+          element.scrollTop = element.scrollHeight; // focus on bottom
+        }
+      };
+    })(),
+    canvas: (function() {
+      var canvas = document.getElementById('canvas');
+      // Emscripten SDL2 resizes the canvas backing store itself; keep the
+      // CSS size above (960x765) and let the browser scale crisply.
+      return canvas;
+    })(),
+    setStatus: function(text) {
+      if (!Module.setStatus.last) Module.setStatus.last = { time: Date.now(), text: '' };
+      if (text === Module.setStatus.last.text) return;
+      var m = text.match(/([^(]+)\((\d+(\.\d+)?)\/(\d+)\)/);
+      var now = Date.now();
+      if (m && now - Module.setStatus.last.time < 30) return; // if this is a progress update, skip if too soon
+      Module.setStatus.last.time = now;
+      Module.setStatus.last.text = text;
+      if (m) {
+        text = m[1];
+        progressElement.value = parseInt(m[2])*100;
+        progressElement.max = parseInt(m[4])*100;
+        progressElement.hidden = false;
+      } else {
+        progressElement.value = null;
+        progressElement.max = null;
+        progressElement.hidden = true;
+      }
+      statusElement.innerHTML = text;
+    },
+    totalDependencies: 0,
+    monitorRunDependencies: function(left) {
+      this.totalDependencies = Math.max(this.totalDependencies, left);
+      Module.setStatus(left ? 'Preparing... (' + (this.totalDependencies-left) + '/' + this.totalDependencies + ')' : 'All downloads complete.');
+    },
+    // NOTE: the IDBFS mount at /pt2home happens here in preRun, not in
+    // the C shim: --wrap=main does not work in emcc 7.0.3 (the wrapper
+    // is dead-code eliminated and never linked), and an EM_ASYNC_JS
+    // mount from a C constructor suspends and never resumes (tested
+    // 2026-12-07). preRun with a run dependency is the supported
+    // pattern: run() awaits the dependency before initRuntime/main, so
+    // the populate sync completes before main starts. FS and IDBFS are
+    // visible from page JS in this build (verified live: typeof FS and
+    // typeof IDBFS are both 'object'), and FS.staticInit() runs at
+    // script evaluation, before preRun, so FS.mkdir/FS.mount work here.
+    // Seeding and chdir happen in onRuntimeInitialized below (after the
+    // preloaded /defaults file has arrived — the datafile dependency is
+    // awaited before initRuntime — and after the populate sync above),
+    // so a saved protracker.ini in IndexedDB is never clobbered by the
+    // defaults, and main() starts with cwd already /pt2home.
+    //
+    // This build's main() is a blocking while loop that never returns
+    // (it runs under Asyncify and yields once per frame), so postRun
+    // never fires — all setup lives here in preRun instead.
+    preRun: [function() {
+      // Mount the persistent working directory (IDBFS at /pt2home) and
+      // load any previously saved files from IndexedDB, before main()
+      // continues. If the mount fails, /pt2home stays a plain memory
+      // dir (created below) and the tracker still boots.
+      var mounted = false;
+      try { FS.mkdir('/pt2home'); } catch (e) { /* may already exist */ }
+      try {
+        FS.mount(IDBFS, {}, '/pt2home');
+        mounted = true;
+      } catch (e) {
+        console.warn('pt2-clone: IDBFS mount failed, running without persistence: ' + e);
+      }
+      if (!mounted || typeof indexedDB === 'undefined') return; // nothing async to wait for
+      Module.addRunDependency('pt2-idbfs-mount');
+      var settled = false;
+      function done() {
+        if (settled) return;
+        settled = true;
+        Module.removeRunDependency('pt2-idbfs-mount');
+      }
+      // Safety: never let a stuck syncfs hang startup forever.
+      setTimeout(done, 5000);
+      try {
+        FS.syncfs(true, function (err) {
+          if (err) console.warn('pt2-clone: IDBFS initial sync failed: ' + err);
+          done();
+        });
+      } catch (e) {
+        console.warn('pt2-clone: IDBFS initial sync threw: ' + e);
+        done();
+      }
+    }, function() {
+      // Merge files added outside the app (files.html) into MEMFS.
+      // IDBFS sync is a whole-filesystem reconcile: a store-direction
+      // syncfs deletes every IndexedDB entry that is not in MEMFS, so
+      // a file uploaded in the manager was wiped by the tracker's next
+      // 10 s flush / tab-close flush, and vanished from
+      // the manager on refresh. This pulls in exactly the entries that
+      // are in IndexedDB but missing from MEMFS (files and dirs), and
+      // never touches anything already in MEMFS, so it cannot clobber
+      // a newer local file.
+      function mergeIdbIntoMemfs() {
+        return new Promise(function (resolve) {
+          try {
+            if (typeof indexedDB === 'undefined' || typeof FS === 'undefined') return resolve();
+            var req = indexedDB.open('/pt2home', 21);
+            req.onupgradeneeded = function (e) {
+              var db = e.target.result, store;
+              if (db.objectStoreNames.contains('FILE_DATA')) store = e.target.transaction.objectStore('FILE_DATA');
+              else store = db.createObjectStore('FILE_DATA');
+              if (!store.indexNames.contains('timestamp')) store.createIndex('timestamp', 'timestamp', { unique: false });
+            };
+            req.onerror = function () { resolve(); };
+            req.onsuccess = function () {
+              var db = req.result, tx, store, kr, vr, keys, vals;
+              try {
+                tx = db.transaction(['FILE_DATA'], 'readonly');
+                store = tx.objectStore('FILE_DATA');
+                kr = store.getAllKeys(); vr = store.getAll();
+              } catch (e) { try { db.close(); } catch (e2) {} return resolve(); }
+              function done() {
+                if (keys === undefined || vals === undefined) return;
+                try {
+                  for (var i = 0; i < keys.length; i++) {
+                    var key = keys[i], val = vals[i];
+                    if (typeof key !== 'string' || key.indexOf('/pt2home/') !== 0) continue;
+                    var exists = false;
+                    try { FS.stat(key); exists = true; } catch (e) {}
+                    if (exists) continue;
+                    var dir = key.slice(0, key.lastIndexOf('/')) || '/';
+                    var parts = dir.split('/').filter(Boolean), p = '';
+                    for (var j = 0; j < parts.length; j++) { p += '/' + parts[j]; try { FS.mkdir(p); } catch (e) {} }
+                    if (val && (val.mode & 0o170000) === 0o040000) {
+                      try { FS.mkdir(key); } catch (e) {}
+                    } else if (val && val.contents) {
+                      try { FS.writeFile(key, val.contents); } catch (e) {}
+                    }
+                  }
+                } catch (e) {}
+                try { db.close(); } catch (e) {}
+                resolve();
+              }
+              kr.onsuccess = function () { keys = kr.result; done(); };
+              vr.onsuccess = function () { vals = vr.result; done(); };
+              kr.onerror = vr.onerror = function () { try { db.close(); } catch (e) {} resolve(); };
+            };
+          } catch (e) { resolve(); }
+        });
+      }
+      // No C code calls FS.syncfs in this build (there is no post-save
+      // sync upstream), so there is no global wrapper: flush() below
+      // merges first, then stores. IDBFS's own auto-persist
+      // (queuePersist) still stores directly, but the 2 s merge below
+      // pulls uploads in long before any save.
+      // Persistence: flush MEMFS to IndexedDB every 10 s and on page hide.
+      // This is the only store sync in this build (saves just write into
+      // MEMFS), so a save reaches IndexedDB within ~10 s. Merge first, so
+      // the store-direction reconcile cannot delete files the manager
+      // added (see mergeIdbIntoMemfs above).
+      function flush() {
+        function store() {
+          try { if (typeof FS !== 'undefined' && FS.syncfs) FS.syncfs(function (err) { if (err) console.warn('pt2-clone: syncfs failed: ' + err); }); } catch (e) {}
+        }
+        mergeIdbIntoMemfs().then(store, store);
+      }
+      setInterval(mergeIdbIntoMemfs, 2000);
+      setInterval(flush, 10000);
+      window.addEventListener('pagehide', flush);
+      // Scopes: the scope thread never runs in this build (see the shim),
+      // so drive them from here — updateScopes() is exported from the wasm
+      // (see -sEXPORTED_FUNCTIONS in the Makefile). Real VU meters do not
+      // animate: updateRealVuMeters() is static and unreachable.
+      setInterval(function () {
+        try { if (typeof Module !== 'undefined' && Module._updateScopes) Module._updateScopes(); } catch (e) {}
+      }, 16);
+    }],
+    // Runs after initRuntime (and after the preloaded /defaults file
+    // and the preRun populate sync above), before main() starts:
+    // seed protracker.ini from the preloaded defaults on first run,
+    // then work from /pt2home so settings and saved files persist.
+    // The seed check runs here, not in preRun, so a saved ini already
+    // loaded from IndexedDB is never overwritten by the defaults.
+    onRuntimeInitialized: function() {
+      try {
+        var hasIni = false;
+        try { FS.stat('/pt2home/protracker.ini'); hasIni = true; } catch (e) {}
+        if (!hasIni) {
+          try { FS.writeFile('/pt2home/protracker.ini', FS.readFile('/defaults/protracker.ini')); } catch (e) {
+            console.warn('pt2-clone: ini seeding failed: ' + e);
+          }
+        }
+      } catch (e) {}
+      try { FS.chdir('/pt2home'); } catch (e) {}
+    }
+  };
+  Module.setStatus('Downloading...');
+  window.onerror = function() {
+    Module.setStatus('Exception thrown, see JavaScript console');
+    Module.setStatus = function(text) {
+      if (text) console.error('[post-exception status] ' + text);
+    };
+  };
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>
